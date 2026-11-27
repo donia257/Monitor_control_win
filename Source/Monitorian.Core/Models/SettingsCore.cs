@@ -130,6 +130,35 @@ namespace Monitorian.Core.Models
 		}
 		private ObservableKeyedList<string, MonitorCustomizationItem> _monitorCustomizations;
 
+		[DataMember(EmitDefaultValue = false)]
+		public Dictionary<string, int> RememberedBrightness
+		{
+			get => _rememberedBrightness;
+			protected set => _rememberedBrightness = value is null
+				? null
+				: new Dictionary<string, int>(value, StringComparer.OrdinalIgnoreCase);
+		}
+		private volatile Dictionary<string, int> _rememberedBrightness;
+		private readonly object _brightnessMemoryLock = new();
+
+		internal void RememberBrightness(string deviceInstanceId, int brightness)
+		{
+			lock (_brightnessMemoryLock)
+			{
+				var previous = _rememberedBrightness;
+				if (previous is not null && previous.TryGetValue(deviceInstanceId, out var saved) && saved == brightness)
+					return;
+
+				// Replace the dictionary so settings serialization can read a stable snapshot.
+				var updated = previous is null
+					? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+					: new Dictionary<string, int>(previous, StringComparer.OrdinalIgnoreCase);
+				updated[deviceInstanceId] = brightness;
+				_rememberedBrightness = updated;
+			}
+			OnPropertyChanged(nameof(RememberedBrightness));
+		}
+
 		/// <summary>
 		/// Device Instance ID of selected monitor
 		/// </summary>
@@ -180,6 +209,8 @@ namespace Monitorian.Core.Models
 			MonitorCustomizations.CollectionChanged += (_, _) => OnPropertyChanged(nameof(MonitorCustomizations));
 			PropertyChanged += async (_, _) => await _save.PushAsync();
 		}
+
+		internal void SavePendingChanges() => _save?.Flush();
 
 		#region Load/Save
 

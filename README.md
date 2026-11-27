@@ -1,5 +1,12 @@
 ﻿# Monitorian
 
+## Monitor_control_win 3.12.2
+
+- **屏幕亮度联动**。从托盘菜单启用「启用屏幕亮度联动」，再点击要关联的屏幕旁的链条图标。调整其中一块屏幕后，其他关联屏幕会移动到各自亮度范围的相同百分比。比如一块屏的范围为 20–80，另一块为 30–90，前者调到 50 时，后者会调到 60。未关联的屏幕可以独立调节。
+- **亮度记忆**。软件按屏幕保存最近一次成功设置的亮度，下次启动时分别恢复。想在 Windows 登录时自动恢复，请在托盘菜单启用「开机时启动」。外接屏若在启动时暂未就绪，软件会重新扫描并尝试恢复。
+
+The download links below refer to the original upstream Monitorian releases.
+
 Monitorian is a Windows desktop tool to adjust the brightness of multiple monitors with ease.
 
 ![Screenshot](Images/Screenshot_main.png)<br>

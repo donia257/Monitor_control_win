@@ -50,6 +50,23 @@ namespace Monitorian.Core.Helper
 			}
 		}
 
+		internal void Flush()
+		{
+			_semaphore.Wait();
+			try
+			{
+				if (!_timer.IsEnabled)
+					return;
+
+				_timer.Stop();
+				_action?.Invoke();
+			}
+			finally
+			{
+				_semaphore.Release();
+			}
+		}
+
 		public virtual async Task PushAsync()
 		{
 			try

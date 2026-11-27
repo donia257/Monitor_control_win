@@ -133,7 +133,7 @@ namespace Monitorian.Core.ViewModels
 				if (_monitor.Brightness == value)
 					return;
 
-				SetBrightness(value);
+				ApplyBrightness(value);
 
 				if (IsSelected)
 					_controller.SaveMonitorUserChanged(this);
@@ -141,7 +141,6 @@ namespace Monitorian.Core.ViewModels
 		}
 
 		public int BrightnessSystemAdjusted => _monitor.BrightnessSystemAdjusted;
-		public int BrightnessSystemChanged => Brightness;
 
 		public bool UpdateBrightness(int brightness = -1)
 		{
@@ -154,8 +153,7 @@ namespace Monitorian.Core.ViewModels
 			switch (result.Status)
 			{
 				case AccessStatus.Succeeded:
-					OnPropertyChanged(nameof(BrightnessSystemChanged)); // This must be prior to Brightness.
-					OnPropertyChanged(nameof(Brightness));
+						OnPropertyChanged(nameof(Brightness));
 					OnPropertyChanged(nameof(BrightnessSystemAdjusted));
 					OnSucceeded();
 					return true;
@@ -221,15 +219,36 @@ namespace Monitorian.Core.ViewModels
 			else if (RangeHighest < brightness)
 				brightness = isCycle ? RangeLowest : RangeHighest;
 
-			SetBrightness(brightness);
+			ApplyBrightness(brightness);
 		}
 
-		private bool SetBrightness(int brightness)
+		internal void RestoreBrightness() => ApplyBrightness(null, updateLinkedMonitors: false);
+
+		internal void SetLinkedBrightness(int brightness) => ApplyBrightness(brightness, updateLinkedMonitors: false);
+
+		private bool ApplyBrightness(int? requestedBrightness, bool updateLinkedMonitors = true)
 		{
+			bool restoring = !requestedBrightness.HasValue;
+			int brightness = requestedBrightness.GetValueOrDefault();
 			AccessResult result;
+			int appliedBrightness;
 			lock (_lock)
 			{
-				result = _monitor.SetBrightness(brightness);
+				if (_isDisposed || !IsReachable || !_monitor.IsBrightnessSupported)
+					return false;
+
+				if (restoring && !_controller.TryGetBrightnessToRestore(DeviceInstanceId, out brightness))
+					return false;
+
+				result = _monitor.Brightness == brightness ? AccessResult.Succeeded : _monitor.SetBrightness(brightness);
+				appliedBrightness = _monitor.Brightness;
+				if (result.Status == AccessStatus.Succeeded)
+				{
+					if (restoring)
+						_controller.FinishBrightnessRestore(DeviceInstanceId);
+					else
+						_controller.RememberBrightness(DeviceInstanceId, appliedBrightness);
+				}
 			}
 
 			switch (result.Status)
@@ -237,6 +256,8 @@ namespace Monitorian.Core.ViewModels
 				case AccessStatus.Succeeded:
 					OnPropertyChanged(nameof(Brightness));
 					OnSucceeded();
+					if (updateLinkedMonitors)
+						_controller.UpdateLinkedBrightness(this, appliedBrightness);
 					return true;
 
 				default:

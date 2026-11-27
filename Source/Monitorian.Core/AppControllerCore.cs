@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -39,6 +40,8 @@ namespace Monitorian.Core
 		private readonly SessionWatcher _sessionWatcher;
 		private readonly PowerWatcher _powerWatcher;
 		private readonly BrightnessWatcher _brightnessWatcher;
+		private readonly ConcurrentDictionary<string, int> _brightnessToRestore = new(StringComparer.OrdinalIgnoreCase);
+		private readonly CancellationTokenSource _restoreCancellation = new();
 
 		protected OperationRecorder Recorder { get; } = new();
 
@@ -64,6 +67,11 @@ namespace Monitorian.Core
 		public virtual async Task InitiateAsync()
 		{
 			await Settings.InitiateAsync();
+			if (Settings.RememberedBrightness is { } remembered)
+			{
+				foreach (var entry in remembered.Where(x => !string.IsNullOrEmpty(x.Key) && x.Value is >= 0 and <= 100))
+					_brightnessToRestore.TryAdd(entry.Key, entry.Value);
+			}
 			Settings.MonitorCustomizations.AbsoluteCapacity = MaxKnownMonitorsCount;
 			Settings.PropertyChanged += OnSettingsChanged;
 
@@ -88,14 +96,40 @@ namespace Monitorian.Core
 			_powerWatcher.Subscribe((e) => OnMonitorsChangeInferred(nameof(PowerWatcher), e), PowerManagement.GetOnPowerSettingChanged());
 			_brightnessWatcher.Subscribe((instanceName, brightness) =>
 			{
-				if (!_sessionWatcher.IsLocked)
-					Update(instanceName, brightness);
+				_current.Dispatcher.BeginInvoke(new Action(() =>
+				{
+					if (!_sessionWatcher.IsLocked)
+						Update(instanceName, brightness);
+				}));
 			},
 			async (message) => await Recorder.RecordAsync(message));
+			RetryStartupBrightnessAsync(_restoreCancellation.Token);
+		}
+
+		private async void RetryStartupBrightnessAsync(CancellationToken cancellationToken)
+		{
+			try
+			{
+				foreach (int seconds in new[] { 2, 4, 8 })
+				{
+					if (_brightnessToRestore.IsEmpty)
+						return;
+
+					await Task.Delay(TimeSpan.FromSeconds(seconds), cancellationToken);
+					if (!_brightnessToRestore.IsEmpty)
+						await ScanAsync();
+				}
+			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+			{
+			}
 		}
 
 		public virtual void End()
 		{
+			_restoreCancellation.Cancel();
+			_restoreCancellation.Dispose();
+			Settings.SavePendingChanges();
 			MonitorsDispose();
 
 			NotifyIconContainer.Dispose();
@@ -323,6 +357,8 @@ namespace Monitorian.Core
 								{
 									if (x.UpdateBrightness())
 									{
+										if (x.Brightness >= 0)
+											x.RestoreBrightness();
 										x.IsTarget = true;
 									}
 									return x.IsControllable;
@@ -392,9 +428,20 @@ namespace Monitorian.Core
 
 		protected virtual void Update(string instanceName, int brightness)
 		{
-			var monitor = Monitors.FirstOrDefault(x => instanceName.StartsWith(x.DeviceInstanceId, StringComparison.OrdinalIgnoreCase));
-			EnsureUnisonWorkable(monitor);
-			monitor?.UpdateBrightness(brightness);
+			MonitorViewModel monitor;
+			lock (_monitorsLock)
+				monitor = Monitors.FirstOrDefault(x => instanceName.StartsWith(x.DeviceInstanceId, StringComparison.OrdinalIgnoreCase));
+
+			if (monitor is null)
+				return;
+
+			int previous = monitor.Brightness;
+			if (monitor.UpdateBrightness(brightness) && previous >= 0 && monitor.Brightness != previous &&
+				Volatile.Read(ref _scanCount) == 0 && !_brightnessToRestore.ContainsKey(monitor.DeviceInstanceId))
+			{
+				RememberBrightness(monitor.DeviceInstanceId, monitor.Brightness);
+				UpdateLinkedBrightness(monitor, monitor.Brightness);
+			}
 		}
 
 		private void MonitorsDispose()
@@ -412,6 +459,38 @@ namespace Monitorian.Core
 
 			SelectedMonitor = monitor;
 			Settings.SelectedDeviceInstanceId = monitor.DeviceInstanceId;
+		}
+
+		internal bool TryGetBrightnessToRestore(string deviceInstanceId, out int brightness) =>
+			_brightnessToRestore.TryGetValue(deviceInstanceId, out brightness);
+
+		internal void FinishBrightnessRestore(string deviceInstanceId) => _brightnessToRestore.TryRemove(deviceInstanceId, out _);
+
+		internal void RememberBrightness(string deviceInstanceId, int brightness)
+		{
+			Settings.RememberBrightness(deviceInstanceId, brightness);
+			FinishBrightnessRestore(deviceInstanceId);
+		}
+
+		internal void UpdateLinkedBrightness(MonitorViewModel source, int brightness)
+		{
+			if (!Settings.EnablesUnison || !source.IsUnison || source.IsRangeChanging || source.RangeLowest >= source.RangeHighest)
+				return;
+
+			MonitorViewModel[] linked;
+			lock (_monitorsLock)
+				linked = Monitors.Where(m => m != source && m.IsUnison && m.IsTarget && m.IsControllable &&
+					!m.IsRangeChanging && m.RangeLowest < m.RangeHighest).ToArray();
+
+			foreach (var monitor in linked)
+				monitor.SetLinkedBrightness(MapLinkedBrightness(brightness, source.RangeLowest, source.RangeHighest,
+					monitor.RangeLowest, monitor.RangeHighest));
+		}
+
+		internal static int MapLinkedBrightness(int brightness, int sourceMin, int sourceMax, int targetMin, int targetMax)
+		{
+			var fraction = (Math.Min(Math.Max(brightness, sourceMin), sourceMax) - sourceMin) / (double)(sourceMax - sourceMin);
+			return (int)Math.Round(targetMin + fraction * (targetMax - targetMin), MidpointRounding.AwayFromZero);
 		}
 
 		#endregion
@@ -444,23 +523,6 @@ namespace Monitorian.Core
 			{
 				Settings.MonitorCustomizations.Remove(deviceInstanceId);
 			}
-		}
-
-		private bool _isUnisonWorkable;
-
-		protected virtual void EnsureUnisonWorkable(MonitorViewModel monitor)
-		{
-			if (_isUnisonWorkable || (monitor is not { IsUnison: true }))
-				return;
-
-			_current.Dispatcher.Invoke(() =>
-			{
-				if (!_current.MainWindow.IsLoaded)
-				{
-					((MainWindow)_current.MainWindow).ShowUnnoticed();
-				}
-				_isUnisonWorkable = true;
-			});
 		}
 
 		#endregion
