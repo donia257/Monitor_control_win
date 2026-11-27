@@ -26,7 +26,7 @@ namespace StartupAgency.Worker
 				throw new ArgumentNullException(nameof(path));
 
 			this._name = name;
-			this._pathWithOption = $"{path} {Option}";
+			this._pathWithOption = $"\"{path}\" {Option}";
 		}
 
 		public bool IsStartedOnSignIn()
